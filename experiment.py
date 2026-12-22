@@ -338,10 +338,11 @@ def intervention(root, manifest, baseline):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=['check', 'run', 'plot', 'equivalence', 'shift'])
+    parser.add_argument('mode', choices=['check', 'run', 'plot', 'equivalence', 'shift', 'report'])
     parser.add_argument('root', type=Path)
     parser.add_argument('--train-seed', type=int, choices=[11, 12], default=11)
     parser.add_argument('--baseline', type=Path)
+    parser.add_argument('--inputs', nargs=4, type=Path, metavar=('NORMAL11', 'NORMAL12', 'SHIFT11', 'SHIFT12'))
     parser.add_argument('--device', choices=['cpu', 'cuda'],
                         default='cuda' if torch.cuda.is_available() else 'cpu')
     args = parser.parse_args()
@@ -351,6 +352,10 @@ def main():
         plot_run(root)
         return
     c = settings(args.train_seed)
+    if args.mode == 'report':
+        if not args.inputs:
+            parser.error('report requires --inputs NORMAL11 NORMAL12 SHIFT11 SHIFT12')
+        args.device = 'cpu'
     if args.mode in ('equivalence', 'shift'):
         if args.baseline is None:
             parser.error('--baseline is required for frozen evaluation')
@@ -366,6 +371,11 @@ def main():
     manifest = snapshot(root, args.mode, args.device, c)
     if args.mode == 'equivalence':
         manifest['seeds'] = seed_map(settings(args.train_seed))
+    if args.mode == 'report':
+        from report import PERIODS, report
+        manifest.update(config=dict(inputs=[p.name for p in args.inputs], periods=PERIODS,
+                                    saturation=1.99, hold_steps=20, angle_deg=15, omega=1),
+                        seeds=dict(train=[11, 12], eval=c['eval_seeds']))
     path = root / 'manifest.json'
     save(path, manifest)
     try:
@@ -375,6 +385,9 @@ def main():
             check(root, manifest)
         elif args.mode == 'run':
             run(root, manifest)
+        elif args.mode == 'report':
+            report(root, args.inputs)
+            manifest.update(input_episodes=80, new_env_steps=0)
         else:
             if args.mode == 'equivalence':
                 check(root, manifest)
