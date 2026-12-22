@@ -1,13 +1,15 @@
-"""M0：真实环境只用于核对接口，规划器测试使用已知分布的假模型。"""
+"""真实环境只用于核对接口，规划器测试使用已知分布的假模型。"""
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock
 
 import gymnasium as gym
 import numpy as np
 import torch
 
-from experiment import Actuator
+from experiment import Actuator, planning_gain, save_npz, trajectory_name
 from model import Ensemble, targets, wrap
 from planner import Config, MPC, reward
 
@@ -116,6 +118,65 @@ class TestPETS(unittest.TestCase):
         torch.testing.assert_close(mpc.mean, torch.tensor([-2., 0.5, 0.]))
         self.assertEqual(mpc.act(np.array([0., 1., 2.], dtype=np.float32)), 0.)
         torch.testing.assert_close(mpc.optimize.call_args.args[0], torch.tensor([torch.pi / 2, 2.]))
+
+
+class TestIntervention(unittest.TestCase):
+    def test_weakened_actuator(self):
+        raw = gym.make("Pendulum-v1")
+        wrapped = Actuator(gym.make("Pendulum-v1"), gain=0.8)
+        self.addCleanup(raw.close)
+        self.addCleanup(wrapped.close)
+        obs, _ = wrapped.reset(seed=1100)
+        np.testing.assert_array_equal(obs, raw.reset(seed=1100)[0])
+        command = np.array([2.], dtype=np.float32)
+        applied = np.array([1.6], dtype=np.float32)
+        np.testing.assert_array_equal(wrapped.action(command), applied)
+        nxt, r_env, *_ = wrapped.step(command)
+        reference, r_raw, *_ = raw.step(applied)
+        np.testing.assert_array_equal(nxt, reference)
+        self.assertEqual(r_env, r_raw)
+        self.assertEqual(command[0], 2.)
+        c, s, omega = obs.astype(float)
+        r_cmd = reward(np.arctan2(s, c), omega, 2.)
+        self.assertAlmostEqual(r_env - r_cmd, 0.00144, delta=2e-7)
+        print(f"g=0.8, u=2, applied=1.6, r_env-r_cmd={r_env-r_cmd:.8f}")
+
+    def test_model_gain_only_scales_dynamics(self):
+        model = TaggedModel()
+        cfg = Config(members=1, particles=1, horizon=3)
+        mpc = MPC(model, cfg, "cpu", (1, 2, 3))
+        self.assertEqual(mpc.model_gain, 1.)
+        mpc.model_gain = 0.8
+        score = mpc.score(torch.zeros(2), torch.tensor([[2., -1., 0.5]]))
+        inputs = torch.stack([x[0, 0, 3] for x in model.inputs])
+        torch.testing.assert_close(inputs, torch.tensor([1.6, -0.8, 0.4]))
+        # 假模型每次转过输入的一半，奖励按原命令和动作前角度计算。
+        expected = -(0.8**2 + 0.4**2 + 0.001 * (2**2 + 1 + 0.5**2))
+        self.assertAlmostEqual(score.item(), expected, places=6)
+
+    def test_gain_schedule(self):
+        self.assertEqual(planning_gain("K", 0, 1.), 1.)
+        for t in (0, 9, 10, 199):
+            self.assertEqual(planning_gain("B", t, 0.8), 1.)
+            self.assertEqual(planning_gain("K", t, 0.8), 0.8)
+            self.assertEqual(planning_gain("K10", t, 0.8), 1. if t < 10 else 0.8)
+        with self.assertRaises(ValueError):
+            planning_gain("unknown", 0, 0.8)
+
+    def test_trajectory_isolation(self):
+        key = (11, 2000, 0.8, "B", 1100)
+        name = trajectory_name(*key)
+        names = {name}
+        for i, value in enumerate((12, 1000, 1., "K", 1101)):
+            names.add(trajectory_name(*key[:i], value, *key[i + 1:]))
+        self.assertEqual(len(names), 6)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / name
+            save_npz(path, u=[2.])
+            with self.assertRaises(FileExistsError):
+                save_npz(path, u=[1.])
+            with np.load(path) as data:
+                np.testing.assert_array_equal(data["u"], [2.])
 
 
 if __name__ == "__main__":

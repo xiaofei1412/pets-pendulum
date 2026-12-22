@@ -32,6 +32,7 @@ class MPC:
             torch.Generator(device=device).manual_seed(s) for s in seeds
         ]
         self.mean = torch.zeros(cfg.horizon, device=device)
+        self.model_gain = 1.0
 
     def score(self, state, actions):
         """[θ, ω], [候选, 时域] -> 每条序列的粒子平均累计回报。"""
@@ -49,7 +50,9 @@ class MPC:
             u = actions[:, t, None].expand_as(theta)
             # Gymnasium 先计当前状态的奖励。按步对粒子求均值后无需恢复粒子编号。
             total += reward(theta, omega, u).mean((0, 2))
-            x = torch.stack((theta.cos(), theta.sin(), omega, u), -1).reshape(b, -1, 4)
+            # 增益只进入预演的动力学。代价、精英更新及实际命令都用原 u。
+            model_u = u if self.model_gain == 1.0 else u * self.model_gain
+            x = torch.stack((theta.cos(), theta.sin(), omega, model_u), -1).reshape(b, -1, 4)
             mean, var = self.model.predict(x)
             delta = (mean + var.sqrt() * noise[t]).view_as(grouped)
             after = torch.stack((wrap(theta + delta[..., 0]),

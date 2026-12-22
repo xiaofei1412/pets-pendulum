@@ -81,7 +81,7 @@ def _frames(root, rows, states):
         fig.text(.05, y - .05, f"{float(row['return_cmd']):.1f} return", size=12, color=INK)
         fig.text(.05, y - .09, f"{float(row['stable_fraction']):.0%} in range", size=12, color=INK)
         theta, omega = states[m]
-        with np.load(root / "frames" / f"{m}_{DEMO}.npz") as data:
+        with np.load(root / "frames" / Path(row.get("trajectory", f"{m}_{DEMO}.npz")).name) as data:
             frames = data["frames"]
             for ax, t in zip(axes[i], (0, mid, 200)):
                 ax.imshow(frames[t])
@@ -134,10 +134,59 @@ def plot_run(root: Path):
             continue
         states, actions = {}, {}
         for m in COLORS:
-            with np.load(root / "eval" / f"{m}_{seed}.npz") as data:
+            with np.load(root / rows[m, seed].get("trajectory", f"eval/{m}_{seed}.npz")) as data:
                 obs = np.vstack((data["obs"][0], data["next_obs"]))
                 states[m] = np.degrees(np.arctan2(obs[:, 1], obs[:, 0])), obs[:, 2]
                 actions[m] = data["u"]
         _trajectory(row, states, actions).savefig(out / f"trajectory_{seed}.png")
         if seed == DEMO:
             _frames(root, rows, states).savefig(out / f"frames_{seed}.png")
+
+
+def plot_intervention(root: Path):
+    """M2a 开发集。只取全回合差值，按训练种子和初态配对展示。"""
+    with (root / "paired.csv").open(encoding="utf-8-sig", newline="") as stream:
+        rows = [r for r in csv.DictReader(stream) if r["period"] == "all"]
+    columns = {"k_b": "K − B", "k10_b": "K10 − B", "k_k10": "K − K10", "b_shift": "B(0.8) − B(1)"}
+    fig = Figure(figsize=(14.4, 8.8), dpi=160)
+    FigureCanvasAgg(fig)
+    fig.text(.045, .925, "Paired differences in 200-step command return", size=21, weight="bold", color=INK)
+    fig.text(.955, .93, "Higher is better →", ha="right", size=13, weight="bold", color=COLORS["B"])
+    fig.text(.045, .872, "Actuator gain is 0.8 except for B(1). B assumes full strength. "
+             "K knows the gain from t = 0 and K10 from t = 10.", color=MUTED, size=12)
+    axes = fig.subplots(2, 4, sharex=True, sharey=True)
+    fig.subplots_adjust(left=.115, right=.905, bottom=.155, top=.774, wspace=.54, hspace=.18)
+    # 同一尺度保留大幅变化和零点附近的差别，右侧数字均为未变换的回报差。
+    limit = max(1., max(abs(float(r[k])) for r in rows for k in columns))
+    ticks = [1, 10 ** int(np.log10(limit))] if limit >= 10 else [1]
+    for i, seed in enumerate((11, 12)):
+        group = sorted((r for r in rows if int(r["train_seed"]) == seed), key=lambda r: int(r["reset_seed"]))
+        resets = [int(r["reset_seed"]) for r in group]
+        if resets != list(range(1100, 1108)):
+            raise ValueError(f"Expected one paired return per reset for training seed {seed}")
+        axes[i, 0].set_ylabel(f"Train seed {seed}", labelpad=17, color=INK, weight="bold", size=12)
+        for ax, (key, title) in zip(axes[i], columns.items()):
+            _axes(ax)
+            if i == 0:
+                ax.set_title(title, color=INK, pad=13, size=13, weight="bold")
+            ax.set_xscale("symlog", linthresh=1)
+            ax.set_xticks([-v for v in reversed(ticks)] + [0] + ticks)
+            ax.xaxis.set_major_formatter("{x:g}")
+            ax.tick_params(axis="x", labelsize=9)
+            ax.tick_params(which="minor", length=0)
+            ax.grid(axis="y", color="#EEF3F5", linewidth=.8)
+            ax.set(xlim=(-1.5 * limit, 1.5 * limit), ylim=(7.5, -.5))
+            ax.set_yticks(range(8), resets)
+            ax.axvline(0, color="#879CA6", lw=1.2)
+            for y, row in enumerate(group):
+                value = float(row[key])
+                color = COLORS["B"] if value > 0 else COLORS["U"] if value < 0 else MUTED
+                ax.plot(value, y, "o", color=color, zorder=3, ms=7)
+                label = f"{value:+.2f}" if abs(value) >= .1 else f"{value:+.2g}"
+                ax.text(1.35, y, label, transform=ax.get_yaxis_transform(), color=color,
+                        ha="right", va="center", size=10)
+    fig.text(.045, .065, "Each row pairs one reset seed. The shared axis is linear within ±1 and logarithmic beyond.",
+             size=11, color=MUTED)
+    fig.text(.045, .023, f"Pendulum-v1    /    Development    /    {root.name}", size=10, color=MUTED)
+    (root / "figures").mkdir(exist_ok=True)
+    fig.savefig(root / "figures" / "paired.png")

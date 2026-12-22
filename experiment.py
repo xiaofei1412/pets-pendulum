@@ -38,8 +38,8 @@ class Actuator(gym.ActionWrapper):
         return np.clip(self.gain * action, -2, 2)
 
 
-def settings():
-    return dict(env='Pendulum-v1', gain=1., train_seed=11, steps=200, episodes=10,
+def settings(train_seed=11):
+    return dict(env='Pendulum-v1', gain=1., train_seed=train_seed, steps=200, episodes=10,
                 checkpoints=[200, 600, 1000, 2000], eval_seeds=list(range(1100, 1108)),
                 render_seed=1100, width=128, epochs=10, batch_size=64, lr=1e-3,
                 weight_decay=[1e-4, 2.5e-4, 2.5e-4, 5e-4], planner=asdict(Config()),
@@ -53,7 +53,7 @@ def seed_map(c):
     train = [derive(0, i) for i in range(c['episodes'])]
     resets = train + c['eval_seeds']
     assert len(set(resets)) == len(resets)
-    assert not set(train).intersection([*range(2100, 2110), *range(3100, 3108)])
+    assert not set(train).intersection([*range(1200, 1210), *range(2100, 2110), *range(3100, 3108)])
     return dict(train=train, init=derive(1), bootstrap=derive(2),
                 random={str(s): derive(3, s) for s in resets},
                 cem_assignment_noise={str(s): [derive(i, s) for i in (4, 5, 6)] for s in resets})
@@ -77,7 +77,7 @@ def snapshot(root, mode, device, c):
         shutil.copyfile(plan, root / 'protocol.md')
     cuda = torch.cuda.is_available()
     return dict(run_id=root.name, started_at=timestamp(), phase=mode, status='running',
-                command='python ' + ' '.join(sys.argv), protocol='v0.1',
+                command='python ' + ' '.join(sys.argv), protocol='v0.2',
                 protocol_sha256=hashlib.sha256(plan.read_bytes()).hexdigest() if plan.exists() else None,
                 source_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in code.iterdir()},
                 config=c, seeds=seed_map(c), python=sys.version, os=platform.platform(),
@@ -104,11 +104,14 @@ def check(root, manifest):
     with (root / 'tests.log').open('w', encoding='utf8') as log:
         import contextlib
         with contextlib.redirect_stdout(log):
-            suite = unittest.defaultTestLoader.loadTestsFromName('test_pets')
+            suite = unittest.defaultTestLoader.loadTestsFromName(
+                'test_pets.TestIntervention' if manifest['phase'] == 'equivalence' else 'test_pets')
             result = unittest.TextTestRunner(stream=log, verbosity=2).run(suite)
     print((root / 'tests.log').read_text(encoding='utf8'))
     if not result.wasSuccessful() or not result.testsRun:
-        raise RuntimeError('M0 tests failed')
+        raise RuntimeError('Interface tests failed')
+    if manifest['phase'] == 'equivalence':
+        return
     # 同尺寸未训练网络，只比较完整决策成本，不评价控制效果。
     for device in (['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']):
         torch.manual_seed(11)
@@ -138,14 +141,39 @@ def stability(next_obs):
     return float(ok[-50:].mean()), int(starts[0] + 20) if len(starts) else None
 
 
+def planning_gain(method, t, gain):
+    # 评估端按授权传入 h，控制器不接收环境、工况、步数或实际力矩。
+    if method == 'B':
+        return 1.0
+    if method == 'K':
+        return gain
+    if method == 'K10':
+        return gain if t >= 10 else 1.0
+    raise ValueError(f'Unknown planning method: {method}')
+
+
+def trajectory_name(train_seed, checkpoint, gain, method, reset_seed):
+    return f's{train_seed}_step{checkpoint}_g{gain}_{method}_{reset_seed}.npz'
+
+
+def save_npz(path, **data):
+    with path.open('xb') as stream:
+        np.savez_compressed(stream, **data)
+
+
 @torch.inference_mode()
 def episode(root, manifest, model, phase, seed, method, checkpoint):
     c, seeds, device = manifest['config'], manifest['seeds'], manifest['device']
-    render = phase == 'eval' and seed == c['render_seed']
-    env = Actuator(gym.make(c['env'], render_mode='rgb_array' if render else None), c['gain'])
-    random = np.random.default_rng(seeds['random'][str(seed)])
-    if method == 'B':
+    gain = 1.0 if phase == 'train' else c['gain']
+    name = trajectory_name(c['train_seed'], checkpoint, gain, method, seed)
+    if method == 'U':
+        random = np.random.default_rng(seeds['random'][str(seed)])
+    elif method in ('B', 'K', 'K10'):
         mpc = MPC(model, Config(**c['planner']), device, seeds['cem_assignment_noise'][str(seed)])
+    else:
+        raise ValueError(f'Unknown method: {method}')
+    render = phase == 'eval' and seed == c['render_seed']
+    env = Actuator(gym.make(c['env'], render_mode='rgb_array' if render else None), gain)
     records, frames = [], []
     try:
         obs, _ = env.reset(seed=seed)
@@ -154,16 +182,26 @@ def episode(root, manifest, model, phase, seed, method, checkpoint):
         for t in range(c['steps']):
             sync(device)
             start = perf_counter()
-            u = mpc.act(obs) if method == 'B' else np.float32(random.uniform(-2, 2))
+            if method == 'U':
+                h = 1.0
+                u = np.float32(random.uniform(-2, 2))
+            else:
+                h = planning_gain(method, t, gain)
+                mpc.model_gain = h
+                u = mpc.act(obs)
             sync(device)
             ms = (perf_counter() - start) * 1000
-            record = dict(obs=obs, u=u, latency_ms=ms)
+            record = dict(obs=obs, u=u, latency_ms=ms, model_gain=h)
             if checkpoint:
                 # 记录端只用当前观测和已选命令。额外诊断预测不参与控制决策。
                 start = perf_counter()
                 x = torch.tensor([*obs, u], dtype=torch.float32, device=device)
                 mean, var = model.predict(x.expand(model.members, 1, 4))
-                record.update(delta_mean=mean[:, 0].cpu().numpy(), delta_var=var[:, 0].cpu().numpy(),
+                delta = mean[:, 0].cpu().numpy()
+                # 所有方法保留 h=1 的未修正预测。先对每个成员的下一速度限幅。
+                raw_omega = float(obs[2]) + delta[:, 1].astype(float)
+                record.update(delta_mean=delta, delta_var=var[:, 0].cpu().numpy(),
+                              omega_raw=raw_omega, omega_bounded=np.clip(raw_omega, -8, 8),
                               prediction_ms=(perf_counter() - start) * 1000)
             action = np.array([u], dtype=np.float32)
             nxt, raw, done, timeout, _ = env.step(action)
@@ -180,19 +218,21 @@ def episode(root, manifest, model, phase, seed, method, checkpoint):
     finally:
         env.close()
     data = {k: np.asarray([r[k] for r in records]) for k in records[0]}
-    name = f'{method}_{seed}.npz'
-    np.savez_compressed(root / phase / name, **data)
+    save_npz(root / phase / name, **data)
     if render:
-        np.savez_compressed(root / 'frames' / name, frames=frames)
+        save_npz(root / 'frames' / name, frames=frames)
     assert len(records) == c['steps'] and timeout and not done
-    np.testing.assert_allclose(data['reward_cmd'], data['reward_env'], rtol=0, atol=4e-6)
+    fee = 0.001 * (data['u']**2 - data['applied']**2)
+    np.testing.assert_allclose(data['reward_cmd'] + fee, data['reward_env'], rtol=0, atol=4e-6)
     fraction, first = stability(data['next_obs'])
     timing = latency(data['latency_ms'])
     row = dict(run_id=root.name, phase=phase, train_seed=c['train_seed'], reset_seed=seed,
-               scenario='normal', method=method, checkpoint_step=checkpoint, steps=len(records),
+               scenario='normal' if gain == 1 else 'attenuated', gain=gain, trajectory=f'{phase}/{name}',
+               method=method, checkpoint_step=checkpoint, steps=len(records),
                return_cmd=data['reward_cmd'].sum(), return_env=data['reward_env'].sum(),
                stable_fraction=fraction, time_to_stable=first, success=int(first is not None),
-               gate_rate=0, effective_correction_rate=0, latency_p50_ms=timing['p50_ms'],
+               gate_rate=0, effective_correction_rate=np.mean(data['model_gain'] != 1),
+               latency_mean_ms=timing['mean_ms'], latency_p50_ms=timing['p50_ms'],
                latency_p95_ms=timing['p95_ms'], status='completed')
     with (root / 'episodes.csv').open('a', encoding='utf8', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=row)
@@ -206,12 +246,16 @@ def episode(root, manifest, model, phase, seed, method, checkpoint):
     return data
 
 
+def load_frozen(path, c, device):
+    model = Ensemble(c['planner']['members'], c['width']).to(device)
+    model.load_state_dict(torch.load(path, map_location=device, weights_only=True))
+    return model.eval().requires_grad_(False)
+
+
 def run(root, manifest):
     c, seeds, device = manifest['config'], manifest['seeds'], manifest['device']
     for folder in ('train', 'eval', 'frames', 'checkpoints'):
         (root / folder).mkdir()
-    if device == 'cuda':
-        torch.cuda.reset_peak_memory_stats()
     torch.manual_seed(seeds['init'])
     model = Ensemble(c['planner']['members'], c['width']).to(device)
     groups = [dict(params=[w], weight_decay=d) for w, d in zip(model.weights, c['weight_decay'])]
@@ -239,10 +283,7 @@ def run(root, manifest):
         save(root / 'manifest.json', manifest)
 
     # 最后一批也完成更新。重新加载冻结快照，评估路径不接收优化器或训练缓冲区。
-    frozen = Ensemble(model.members, c['width']).to(device)
-    frozen.load_state_dict(torch.load(root / 'checkpoints' / f'{step}.pt', map_location=device,
-                                      weights_only=True))
-    frozen.eval().requires_grad_(False)
+    frozen = load_frozen(root / 'checkpoints' / f'{step}.pt', c, device)
     timings = []
     for seed in c['eval_seeds']:
         random = episode(root, manifest, frozen, 'eval', seed, 'U', 0)
@@ -250,16 +291,57 @@ def run(root, manifest):
         np.testing.assert_array_equal(random['obs'][0], pets['obs'][0])
         timings.extend(pets['latency_ms'])
     manifest['eval_latency'] = latency(timings)
-    if device == 'cuda':
-        manifest['peak_allocated_mib'] = torch.cuda.max_memory_allocated() / 2**20
-        manifest['peak_reserved_mib'] = torch.cuda.max_memory_reserved() / 2**20
     print(manifest['eval_latency'])
+
+
+def compare_records(reference, actual, steps):
+    fields = sorted(k for k in reference if not k.endswith('_ms'))
+    for key in fields:
+        np.testing.assert_array_equal(reference[key][:steps], actual[key][:steps], err_msg=key)
+    return fields
+
+
+def intervention(root, manifest, baseline):
+    c = manifest['config']
+    parent = json.loads((baseline / 'manifest.json').read_text(encoding='utf8'))
+    assert parent['status'] == 'completed' and parent['phase'] == 'run'
+    assert parent['config'] == settings(c['train_seed']) and parent['seeds'] == manifest['seeds']
+    checkpoint = baseline / 'checkpoints' / '2000.pt'
+    manifest.update(parent=baseline.name, model_sha256=hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+                    checks={})
+    model = load_frozen(checkpoint, c, manifest['device'])
+    (root / 'eval').mkdir()
+    for seed in c['eval_seeds']:
+        records = {method: episode(root, manifest, model, 'eval', seed, method, 2000)
+                   for method in c['methods']}
+        b = records['B']
+        for data in records.values():
+            np.testing.assert_array_equal(b['obs'][0], data['obs'][0])
+            raw = data['obs'][:, 2:3].astype(float) + data['delta_mean'][..., 1]
+            np.testing.assert_array_equal(data['omega_raw'], raw)
+            np.testing.assert_array_equal(data['omega_bounded'], np.clip(raw, -8, 8))
+        if manifest['phase'] == 'equivalence':
+            with (baseline / 'episodes.csv').open(encoding='utf8') as stream:
+                row = next(r for r in csv.DictReader(stream) if r['phase'] == 'eval'
+                           and r['method'] == 'B' and int(r['reset_seed']) == seed)
+            with np.load(baseline / row.get('trajectory', f'eval/B_{seed}.npz')) as old:
+                manifest['old_fields'] = compare_records(old, b, 200)
+                compare_records(old, records['K'], 200)
+            steps, other = 200, 'K'
+        else:
+            steps, other = 10, 'K10'
+        fields = compare_records(b, records[other], steps)
+        manifest['checks'][str(seed)] = dict(equal_steps=steps, fields=fields)
+        save(root / 'manifest.json', manifest)
+        print(f'B and {other} identical through t={steps-1} reset={seed}', flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=['check', 'run', 'plot'])
+    parser.add_argument('mode', choices=['check', 'run', 'plot', 'equivalence', 'shift'])
     parser.add_argument('root', type=Path)
+    parser.add_argument('--train-seed', type=int, choices=[11, 12], default=11)
+    parser.add_argument('--baseline', type=Path)
     parser.add_argument('--device', choices=['cpu', 'cuda'],
                         default='cuda' if torch.cuda.is_available() else 'cpu')
     args = parser.parse_args()
@@ -268,24 +350,43 @@ def main():
         from plots import plot_run
         plot_run(root)
         return
-    c = settings()
+    c = settings(args.train_seed)
+    if args.mode in ('equivalence', 'shift'):
+        if args.baseline is None:
+            parser.error('--baseline is required for frozen evaluation')
+        c.update(render_seed=None, methods=['B', 'K'], checkpoint_step=2000)
+        if args.mode == 'equivalence':
+            c.update(eval_seeds=[1100])
+        else:
+            c.update(gain=0.8, methods=['B', 'K', 'K10'], delay_steps=10)
     torch.set_num_threads(c['threads'])
     torch.use_deterministic_algorithms(True)
     root.mkdir(parents=True)
     start = perf_counter()
     manifest = snapshot(root, args.mode, args.device, c)
+    if args.mode == 'equivalence':
+        manifest['seeds'] = seed_map(settings(args.train_seed))
     path = root / 'manifest.json'
     save(path, manifest)
     try:
+        if args.device == 'cuda':
+            torch.cuda.reset_peak_memory_stats()
         if args.mode == 'check':
             check(root, manifest)
-        else:
+        elif args.mode == 'run':
             run(root, manifest)
+        else:
+            if args.mode == 'equivalence':
+                check(root, manifest)
+            intervention(root, manifest, args.baseline)
         manifest['status'] = 'completed'
     except BaseException:
         manifest.update(status='failed', error=traceback.format_exc())
         raise
     finally:
+        if args.device == 'cuda':
+            manifest['peak_allocated_mib'] = torch.cuda.max_memory_allocated() / 2**20
+            manifest['peak_reserved_mib'] = torch.cuda.max_memory_reserved() / 2**20
         manifest.update(finished_at=timestamp(), wall_s=perf_counter() - start)
         save(path, manifest)
 
