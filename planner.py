@@ -81,3 +81,21 @@ class MPC:
         plan = self.optimize(state)
         self.mean = torch.cat((plan[1:], plan.new_zeros(1)))
         return plan[0].item()
+
+
+class ExpectedMPC(MPC):
+    """PE-E 消融沿用同一 CEM，只把每个候选的传播改为一条均值轨迹。"""
+
+    def score(self, state, actions):
+        n, horizon = actions.shape
+        theta, omega = state.expand(n, 2).unbind(-1)
+        total = actions.new_zeros(n)
+        for t in range(horizon):
+            u = actions[:, t]
+            total += reward(theta, omega, u)
+            x = torch.stack((theta.cos(), theta.sin(), omega, u), -1)
+            mean, _ = self.model.predict(x.expand(self.cfg.members, -1, -1))
+            delta = mean.mean(0)
+            theta = wrap(theta + delta[:, 0])
+            omega = (omega + delta[:, 1]).clamp(-8, 8)
+        return total

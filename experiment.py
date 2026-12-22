@@ -25,8 +25,9 @@ import gymnasium as gym
 import numpy as np
 import torch
 
+from adapt import GRID, MIN_RMS, PENALTY, WINDOW, Monitor
 from model import Ensemble, targets
-from planner import Config, MPC, reward
+from planner import Config, ExpectedMPC, MPC, reward
 
 
 class Actuator(gym.ActionWrapper):
@@ -104,13 +105,14 @@ def check(root, manifest):
     with (root / 'tests.log').open('w', encoding='utf8') as log:
         import contextlib
         with contextlib.redirect_stdout(log):
-            suite = unittest.defaultTestLoader.loadTestsFromName(
-                'test_pets.TestIntervention' if manifest['phase'] == 'equivalence' else 'test_pets')
+            suite = unittest.defaultTestLoader.loadTestsFromNames(
+                ['test_pets.TestIntervention'] if manifest['phase'] == 'equivalence'
+                else ['test_pets', 'test_adapt'])
             result = unittest.TextTestRunner(stream=log, verbosity=2).run(suite)
     print((root / 'tests.log').read_text(encoding='utf8'))
     if not result.wasSuccessful() or not result.testsRun:
         raise RuntimeError('Interface tests failed')
-    if manifest['phase'] == 'equivalence':
+    if manifest['phase'] in ('equivalence', 'verify'):
         return
     # 同尺寸未训练网络，只比较完整决策成本，不评价控制效果。
     for device in (['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']):
@@ -162,16 +164,21 @@ def save_npz(path, **data):
 
 
 @torch.inference_mode()
-def episode(root, manifest, model, phase, seed, method, checkpoint):
+def episode(root, manifest, model, phase, seed, method, checkpoint, gain=None):
     c, seeds, device = manifest['config'], manifest['seeds'], manifest['device']
-    gain = 1.0 if phase == 'train' else c['gain']
+    if gain is None:
+        gain = 1.0 if phase == 'train' else c['gain']
     name = trajectory_name(c['train_seed'], checkpoint, gain, method, seed)
     if 'planner_seed' in c:
         name = f"p{c['planner_seed']}_" + name
+    monitor = None
     if method == 'U':
         random = np.random.default_rng(seeds['random'][str(seed)])
-    elif method in ('B', 'K', 'K10'):
-        mpc = MPC(model, Config(**c['planner']), device, seeds['cem_assignment_noise'][str(seed)])
+    elif method in ('B', 'K', 'K10', 'A', 'R', 'E'):
+        planner = ExpectedMPC if method == 'E' else MPC
+        mpc = planner(model, Config(**c['planner']), device, seeds['cem_assignment_noise'][str(seed)])
+        if method in ('A', 'R'):
+            monitor = Monitor(model, method, c['threshold_R'])
     else:
         raise ValueError(f'Unknown method: {method}')
     render = phase == 'eval' and seed == c['render_seed']
@@ -188,7 +195,12 @@ def episode(root, manifest, model, phase, seed, method, checkpoint):
                 h = 1.0
                 u = np.float32(random.uniform(-2, 2))
             else:
-                h = planning_gain(method, t, gain)
+                if monitor:
+                    decision = monitor.decision()
+                    h = decision['model_gain']
+                    decision_ms = (perf_counter() - start) * 1000
+                else:
+                    h = 1.0 if method == 'E' else planning_gain(method, t, gain)
                 mpc.model_gain = h
                 u = mpc.act(obs)
             sync(device)
@@ -197,7 +209,7 @@ def episode(root, manifest, model, phase, seed, method, checkpoint):
             if 'planner_seed' in c:
                 record.update(train_seed=c['train_seed'], planner_seed=c['planner_seed'])
             if checkpoint:
-                # 记录端只用当前观测和已选命令。额外诊断预测不参与控制决策。
+                # 原命令的预测只在执行后进入 A/R 历史，不能用于本步选动作。
                 start = perf_counter()
                 x = torch.tensor([*obs, u], dtype=torch.float32, device=device)
                 mean, var = model.predict(x.expand(model.members, 1, 4))
@@ -209,6 +221,12 @@ def episode(root, manifest, model, phase, seed, method, checkpoint):
                               prediction_ms=(perf_counter() - start) * 1000)
             action = np.array([u], dtype=np.float32)
             nxt, raw, done, timeout, _ = env.step(action)
+            if monitor:
+                start = perf_counter()
+                monitor.observe(obs, u, nxt, record['omega_bounded'])
+                # 两组均计入共同的原命令预测、历史维护和实际估计，排除环境与写盘。
+                update_ms = record['prediction_ms'] + (perf_counter() - start) * 1000
+                record.update(**decision, monitor_ms=decision_ms + update_ms, latency_ms=ms + update_ms)
             theta = np.arctan2(float(obs[1]), float(obs[0]))
             cmd = reward(theta, float(obs[2]), float(u))
             record.update(next_obs=nxt, reward_env=raw, reward_cmd=cmd, terminated=done,
@@ -240,6 +258,9 @@ def episode(root, manifest, model, phase, seed, method, checkpoint):
                latency_p95_ms=timing['p95_ms'], status='completed')
     if 'planner_seed' in c:
         row['planner_seed'] = c['planner_seed']
+    if monitor:
+        row.update(eligible_rate=data['eligible'].mean(), gate_rate=data['triggered'].mean(),
+                   estimate_rate=data['estimated'].mean(), monitor_mean_ms=data['monitor_ms'].mean())
     with (root / 'episodes.csv').open('a', encoding='utf8', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=row)
         if stream.tell() == 0:
@@ -348,14 +369,55 @@ def intervention(root, manifest, baseline):
         print(f'B and {other} identical through t={steps-1} reset={seed}', flush=True)
 
 
+def evaluate_frozen(root, manifest, baseline, diagnosis):
+    """每组重新 reset。交换流只换规划器的三个发生器，不换训练权重。"""
+    c, mode = manifest['config'], manifest['phase']
+    model = frozen_parent(manifest, baseline)
+    if mode == 'adaptive':
+        meta = json.loads((diagnosis / 'manifest.json').read_text(encoding='utf8'))
+        assert meta['phase'] == 'diagnose' and meta['status'] == 'completed'
+        assert meta['protocol_sha256'] == manifest['protocol_sha256']
+        assert meta['config']['inputs'][c['train_seed'] - 11] == baseline.name
+        path = diagnosis / 'thresholds.json'
+        thresholds = json.loads(path.read_text(encoding='utf8'))
+        c.update(threshold_R=thresholds[str(c['train_seed'])]['R'], diagnosis=diagnosis.name,
+                 thresholds_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        assert c['thresholds_sha256'] == meta['thresholds_sha256']
+    phase = 'calibration' if mode == 'calibrate' else 'eval'
+    (root / phase).mkdir()
+    save(root / 'manifest.json', manifest)
+    for gain in c['gains']:
+        if mode == 'adaptive':
+            from report import read_run
+            index = c['train_seed'] - 11 + (2 if gain != 1 else 0)
+            source, original = read_run(diagnosis.parent / meta['config']['inputs'][index])
+            assert source['seeds'] == manifest['seeds']
+        for seed in c['eval_seeds']:
+            records = {m: episode(root, manifest, model, phase, seed, m, 2000, gain)
+                       for m in c['methods']}
+            if mode == 'swap':
+                compare_records(records['B'], records['K10'], WINDOW)
+                manifest['checks'][str(seed)] = dict(equal_steps=WINDOW)
+            if mode == 'adaptive':
+                # 在控制回合结束后核验旧 B 的所有共有字段，避免参考轨迹参与决策。
+                b = {k: v for k, v in original['B', seed].items() if k != 'path'}
+                for method, z in records.items():
+                    changed = np.flatnonzero(z['corrected'])
+                    prefix = int(changed[0]) if len(changed) else c['steps']
+                    assert prefix >= WINDOW
+                    compare_records(b, z, prefix)
+                    manifest['checks'][f'{gain}/{seed}/{method}'] = dict(equal_steps=prefix)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=['check', 'run', 'plot', 'equivalence', 'shift', 'report',
-                                         'calibrate'])
+    parser.add_argument('mode', choices=['check', 'verify', 'run', 'plot', 'equivalence', 'shift', 'report',
+                                         'calibrate', 'diagnose', 'adaptive', 'swap', 'expect', 'control'])
     parser.add_argument('root', type=Path)
     parser.add_argument('--train-seed', type=int, choices=[11, 12], default=11)
     parser.add_argument('--baseline', type=Path)
-    parser.add_argument('--inputs', nargs=4, type=Path, metavar=('NORMAL11', 'NORMAL12', 'SHIFT11', 'SHIFT12'))
+    parser.add_argument('--inputs', nargs='+', type=Path)
+    parser.add_argument('--diagnosis', type=Path)
     parser.add_argument('--device', choices=['cpu', 'cuda'],
                         default='cuda' if torch.cuda.is_available() else 'cpu')
     args = parser.parse_args()
@@ -365,16 +427,30 @@ def main():
         plot_run(root)
         return
     c = settings(args.train_seed)
-    if args.mode == 'report':
-        if not args.inputs:
-            parser.error('report requires --inputs NORMAL11 NORMAL12 SHIFT11 SHIFT12')
+    offline = {'report': 4, 'diagnose': 6, 'control': 10}
+    frozen = ('calibrate', 'adaptive', 'swap', 'expect')
+    if args.mode in offline:
+        if len(args.inputs or []) != offline[args.mode]:
+            parser.error(f'{args.mode} requires {offline[args.mode]} folders after --inputs')
         args.device = 'cpu'
-    if args.mode in ('equivalence', 'shift', 'calibrate'):
+    if args.mode in ('equivalence', 'shift', *frozen):
         if args.baseline is None:
             parser.error('--baseline is required for frozen evaluation')
         c.update(render_seed=None, methods=['B', 'K'], checkpoint_step=2000)
-        if args.mode == 'calibrate':
-            c.update(eval_seeds=list(range(1200, 1210)), methods=['B'], planner_seed=args.train_seed)
+        if args.mode in frozen:
+            c.update(planner_seed=args.train_seed, methods=['B'], gains=[1.])
+            if args.mode == 'calibrate':
+                c.update(eval_seeds=list(range(1200, 1210)))
+            elif args.mode == 'swap':
+                c.update(gain=.8, gains=[.8], planner_seed=12 if args.train_seed == 11 else 11,
+                         methods=['B', 'K10'], delay_steps=WINDOW)
+            elif args.mode == 'expect':
+                c.update(methods=['E'], propagation='PE-E', states_per_candidate=1)
+            else:
+                if args.diagnosis is None:
+                    parser.error('adaptive requires --diagnosis')
+                del c['gain']
+                c.update(gains=[1., .8], methods=['A', 'R'])
         elif args.mode == 'equivalence':
             c.update(eval_seeds=[1100])
         else:
@@ -386,26 +462,43 @@ def main():
     manifest = snapshot(root, args.mode, args.device, c)
     if args.mode == 'equivalence':
         manifest['seeds'] = seed_map(settings(args.train_seed))
-    if args.mode == 'report':
-        from report import PERIODS, report
+    if args.mode == 'swap':
+        stream_map = seed_map(settings(c['planner_seed']))['cem_assignment_noise']
+        for reset in c['eval_seeds']:
+            manifest['seeds']['cem_assignment_noise'][str(reset)] = stream_map[str(reset)]
+    if args.mode in offline:
+        from report import PERIODS
         manifest.update(config=dict(inputs=[p.name for p in args.inputs], periods=PERIODS,
                                     saturation=1.99, hold_steps=20, angle_deg=15, omega=1),
                         seeds=dict(train=[11, 12], eval=c['eval_seeds']))
+    if args.mode in ('diagnose', 'adaptive'):
+        manifest['config'].update(window=WINDOW, penalty=PENALTY, grid=GRID.tolist(),
+                                  min_command_rms=MIN_RMS, member_omega_clip=8.)
+    if args.mode == 'diagnose':
+        manifest['seeds']['calibration'] = list(range(1200, 1210))
+        manifest['config'].update(quantile='linear', q=.95, q_low=.5, strict_alarm=True)
     path = root / 'manifest.json'
     save(path, manifest)
     try:
         if args.device == 'cuda':
             torch.cuda.reset_peak_memory_stats()
-        if args.mode == 'check':
+        if args.mode in ('check', 'verify'):
             check(root, manifest)
         elif args.mode == 'run':
             run(root, manifest)
-        elif args.mode == 'calibrate':
-            model = frozen_parent(manifest, args.baseline)
-            (root / 'calibration').mkdir()
-            for seed in c['eval_seeds']:
-                episode(root, manifest, model, 'calibration', seed, 'B', 2000)
+        elif args.mode in frozen:
+            evaluate_frozen(root, manifest, args.baseline, args.diagnosis)
+        elif args.mode == 'diagnose':
+            from diagnosis import diagnose
+            diagnose(root, args.inputs)
+            manifest.update(input_episodes=52, new_env_steps=0,
+                            thresholds_sha256=hashlib.sha256((root / 'thresholds.json').read_bytes()).hexdigest())
+        elif args.mode == 'control':
+            from control_report import report
+            report(root, args.inputs)
+            manifest.update(input_episodes=160, new_env_steps=0)
         elif args.mode == 'report':
+            from report import report
             report(root, args.inputs)
             manifest.update(input_episodes=80, new_env_steps=0)
         else:
