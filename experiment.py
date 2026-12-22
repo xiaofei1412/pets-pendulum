@@ -77,7 +77,7 @@ def snapshot(root, mode, device, c):
         shutil.copyfile(plan, root / 'protocol.md')
     cuda = torch.cuda.is_available()
     return dict(run_id=root.name, started_at=timestamp(), phase=mode, status='running',
-                command='python ' + ' '.join(sys.argv), protocol='v0.2',
+                command='python ' + ' '.join(sys.argv), protocol='v0.3',
                 protocol_sha256=hashlib.sha256(plan.read_bytes()).hexdigest() if plan.exists() else None,
                 source_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in code.iterdir()},
                 config=c, seeds=seed_map(c), python=sys.version, os=platform.platform(),
@@ -166,6 +166,8 @@ def episode(root, manifest, model, phase, seed, method, checkpoint):
     c, seeds, device = manifest['config'], manifest['seeds'], manifest['device']
     gain = 1.0 if phase == 'train' else c['gain']
     name = trajectory_name(c['train_seed'], checkpoint, gain, method, seed)
+    if 'planner_seed' in c:
+        name = f"p{c['planner_seed']}_" + name
     if method == 'U':
         random = np.random.default_rng(seeds['random'][str(seed)])
     elif method in ('B', 'K', 'K10'):
@@ -192,6 +194,8 @@ def episode(root, manifest, model, phase, seed, method, checkpoint):
             sync(device)
             ms = (perf_counter() - start) * 1000
             record = dict(obs=obs, u=u, latency_ms=ms, model_gain=h)
+            if 'planner_seed' in c:
+                record.update(train_seed=c['train_seed'], planner_seed=c['planner_seed'])
             if checkpoint:
                 # 记录端只用当前观测和已选命令。额外诊断预测不参与控制决策。
                 start = perf_counter()
@@ -234,6 +238,8 @@ def episode(root, manifest, model, phase, seed, method, checkpoint):
                gate_rate=0, effective_correction_rate=np.mean(data['model_gain'] != 1),
                latency_mean_ms=timing['mean_ms'], latency_p50_ms=timing['p50_ms'],
                latency_p95_ms=timing['p95_ms'], status='completed')
+    if 'planner_seed' in c:
+        row['planner_seed'] = c['planner_seed']
     with (root / 'episodes.csv').open('a', encoding='utf8', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=row)
         if stream.tell() == 0:
@@ -301,15 +307,21 @@ def compare_records(reference, actual, steps):
     return fields
 
 
-def intervention(root, manifest, baseline):
+def frozen_parent(manifest, baseline):
     c = manifest['config']
     parent = json.loads((baseline / 'manifest.json').read_text(encoding='utf8'))
     assert parent['status'] == 'completed' and parent['phase'] == 'run'
-    assert parent['config'] == settings(c['train_seed']) and parent['seeds'] == manifest['seeds']
+    assert parent['config'] == settings(c['train_seed']) and parent['seeds'] == seed_map(parent['config'])
     checkpoint = baseline / 'checkpoints' / '2000.pt'
     manifest.update(parent=baseline.name, model_sha256=hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
                     checks={})
-    model = load_frozen(checkpoint, c, manifest['device'])
+    return load_frozen(checkpoint, c, manifest['device'])
+
+
+def intervention(root, manifest, baseline):
+    c = manifest['config']
+    model = frozen_parent(manifest, baseline)
+    assert manifest['seeds'] == seed_map(settings(c['train_seed']))
     (root / 'eval').mkdir()
     for seed in c['eval_seeds']:
         records = {method: episode(root, manifest, model, 'eval', seed, method, 2000)
@@ -338,7 +350,8 @@ def intervention(root, manifest, baseline):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=['check', 'run', 'plot', 'equivalence', 'shift', 'report'])
+    parser.add_argument('mode', choices=['check', 'run', 'plot', 'equivalence', 'shift', 'report',
+                                         'calibrate'])
     parser.add_argument('root', type=Path)
     parser.add_argument('--train-seed', type=int, choices=[11, 12], default=11)
     parser.add_argument('--baseline', type=Path)
@@ -356,11 +369,13 @@ def main():
         if not args.inputs:
             parser.error('report requires --inputs NORMAL11 NORMAL12 SHIFT11 SHIFT12')
         args.device = 'cpu'
-    if args.mode in ('equivalence', 'shift'):
+    if args.mode in ('equivalence', 'shift', 'calibrate'):
         if args.baseline is None:
             parser.error('--baseline is required for frozen evaluation')
         c.update(render_seed=None, methods=['B', 'K'], checkpoint_step=2000)
-        if args.mode == 'equivalence':
+        if args.mode == 'calibrate':
+            c.update(eval_seeds=list(range(1200, 1210)), methods=['B'], planner_seed=args.train_seed)
+        elif args.mode == 'equivalence':
             c.update(eval_seeds=[1100])
         else:
             c.update(gain=0.8, methods=['B', 'K', 'K10'], delay_steps=10)
@@ -385,6 +400,11 @@ def main():
             check(root, manifest)
         elif args.mode == 'run':
             run(root, manifest)
+        elif args.mode == 'calibrate':
+            model = frozen_parent(manifest, args.baseline)
+            (root / 'calibration').mkdir()
+            for seed in c['eval_seeds']:
+                episode(root, manifest, model, 'calibration', seed, 'B', 2000)
         elif args.mode == 'report':
             report(root, args.inputs)
             manifest.update(input_episodes=80, new_env_steps=0)
