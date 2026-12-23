@@ -109,6 +109,31 @@ foreach ($mode in 'swap','expect') {
 - `swap` 固定模型，交换 CEM、成员分派和高斯噪声三条流，只跑衰减下的 B/K10。`expect` 在正常条件下运行 PE-E，每候选只传播一个状态，取五成员增量均值，无采样噪声。与 B 共用 CEM 初始分布、随机流和搜索预算，选择不同精英后候选可以分叉。
 - `control` 只读回放。主表 `paired.csv` 保留逐对与分段命令回报差，`by_seed.csv` 按模型汇总，`pooled.csv` 对模型等权。交换流和 PE-E 单列在 `swap_*`、`expect_*`。过底指相邻角度在 ±π 处跨界，先核对每步短弧小于 π。过底和连续稳定记完成步数，首次报警和修正记从 0 开始的决策 t。过底分类仅用于事后描述。
 
+### v1.0 正式入口与 M3 回放
+
+[formal.py](formal.py) 要求本地有经核对的 v1.0 协议原件 `../internal/PLAN.md` 和上文开发回合。该协议未随代码发布。运行前检查协议 SHA-256、开发回归、源码快照及配对清单，沿用同一软件与硬件环境。示例使用 PowerShell，命令失败时停止，保留本轮目录。
+
+```powershell
+$m3 = "../runs/$(Get-Date -Format yyyyMMdd_HHmmss)_M3"
+$dev = @($run, $normal12, $weak11, "${prefix}_cal11", "${prefix}_cal12", $diag, "${prefix}_adaptive11", "${prefix}_swap11")
+& $python experiment.py preflight "${m3}_preflight" --inputs @dev
+if ($LASTEXITCODE) { throw 'preflight' }
+& $python experiment.py matrix "${m3}_matrix" --inputs "${m3}_preflight"
+if ($LASTEXITCODE) { throw 'matrix' }
+$batches = @()
+foreach ($seed in 101..105) {
+    $folder = "${m3}_seed$seed"
+    & $python experiment.py m3 $folder --train-seed $seed --inputs "${m3}_matrix"
+    if ($LASTEXITCODE) { throw "m3 $seed" }
+    $batches += $folder
+}
+& $python experiment.py m3-report "${m3}_report" --inputs "${m3}_matrix" @batches
+```
+
+- `preflight` 在开发数据上重训种子 11，对照四个快照和整回合记录。CUDA 版本用 CUDA Graph 重放固定形状的粒子传播，随机采样、精英筛选和更新仍在图外。`matrix` 只生成配置、随机流和任务键。只有 `keys.csv` 进入本阶段运行。
+- 每个模型训练 2,000 步。早期快照仅评估 3100–3103，最终快照的正常 B 复用这四个初态画学习曲线。正常校准用 2100–2109。最终评估用 3100–3107，在正常条件跑 U，在 1.0、0.8、0.6 跑 B。U 仅随机选动作，旁路记录末模型的预测。五批共 64,000 环境步，独立记录开发和接口测试预算。
+- `m3-report` 只读上述目录。[回报与配对](m3_report.py)输出 `learning.png`、`groups.csv` 和 `paired.csv` 等。[离线诊断](diagnosis.py)输出 `thresholds.json`、`steps.csv`、`events.csv`、`posture.csv`、`warnings.csv` 和 `scatter.png` 等。按模型和工况计算预警，主口径为 `bounded=True`、`subset=eligible`。前十步没有完整历史。拟合增益只对原命令做一步预测，不改变已执行的动作，不能据此推算闭环回报。
+
 ## 复现范围
 
 1. 第一回合均匀随机采样 200 步。每个训练回合结束后，用目前为止所有训练转移更新模型。后九回合由 PETS 控制。最终用第 2,000 步更新后的固定快照评估，评估轨迹不参与训练。
