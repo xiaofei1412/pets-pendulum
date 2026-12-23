@@ -16,7 +16,7 @@ from adapt import GRID, MIN_RMS, PENALTY, WINDOW
 from report import write_table
 
 
-MODES = ('preflight', 'matrix', 'm3', 'm3-report')
+MODES = ('preflight', 'matrix', 'm3', 'm3-report', 'm4-check', 'm4', 'm4-report')
 PROTOCOL = 'd8185091fd90d0475d87cdfd06e20542435434eafecd071b1701c1816f61c36c'
 TRAINS = (101, 102, 103, 104, 105)
 CALIBRATION = tuple(range(2100, 2110))
@@ -283,11 +283,13 @@ def execute(args):
     if digest(Path('../internal/PLAN.md')) != PROTOCOL:
         raise ValueError('Protocol digest mismatch')
     phase, root, inputs = args.mode, args.root, args.inputs or []
-    if len(inputs) != {'preflight':8, 'matrix':1, 'm3':1, 'm3-report':1+len(TRAINS)}[phase]:
+    counts = {'preflight':8, 'matrix':1, 'm3':1, 'm3-report':1+len(TRAINS),
+              'm4-check':2, 'm4':1, 'm4-report':1+len(TRAINS)}
+    if len(inputs) != counts[phase]:
         raise ValueError('Check ordered input directories')
-    if (phase == 'm3' and args.train_seed not in TRAINS) or (phase != 'm3' and args.train_seed is not None):
-        raise ValueError('Only m3 accepts a locked training seed')
-    device = 'cpu' if phase == 'm3-report' else args.device
+    if args.train_seed not in (TRAINS if phase in ('m3', 'm4') else (None,)):
+        raise ValueError('Only m3 and m4 accept a locked training seed')
+    device = 'cpu' if phase.endswith('-report') else args.device
     c = settings(11, range(1100, 1108), range(1200, 1210), device) if phase == 'preflight' else {}
     torch.set_num_threads(ex.settings()['threads'])
     torch.use_deterministic_algorithms(True)
@@ -302,7 +304,11 @@ def execute(args):
         assert digest(root/'protocol.md') == m['protocol_sha256'] == PROTOCOL
         if device == 'cuda':
             torch.cuda.reset_peak_memory_stats()
-        run_locked(root, m, inputs, args.train_seed)
+        if phase.startswith('m4'):
+            from m4 import run
+            run(root, m, inputs, args.train_seed, args.baseline)
+        else:
+            run_locked(root, m, inputs, args.train_seed)
         m['status'] = 'completed'
     except BaseException:
         m.update(status='failed', error=traceback.format_exc())

@@ -59,7 +59,9 @@ def check_trace(z, row, gain, method, config):
         np.testing.assert_array_equal(z['model_gain'], z['estimate'])
     else:
         h = np.ones(200)
-        if method == 'K10':
+        if method == 'K':
+            h[:] = gain  # 正式 K 从 t=0 知情，仅改变规划内的模型输入。
+        elif method == 'K10':
             h[10:] = gain
         np.testing.assert_array_equal(z['model_gain'], h)
 

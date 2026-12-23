@@ -134,6 +134,29 @@ foreach ($seed in 101..105) {
 - 每个模型训练 2,000 步。早期快照仅评估 3100–3103，最终快照的正常 B 复用这四个初态画学习曲线。正常校准用 2100–2109。最终评估用 3100–3107，在正常条件跑 U，在 1.0、0.8、0.6 跑 B。U 仅随机选动作，旁路记录末模型的预测。五批共 64,000 环境步，独立记录开发和接口测试预算。
 - `m3-report` 只读上述目录。[回报与配对](m3_report.py)输出 `learning.png`、`groups.csv` 和 `paired.csv` 等。[离线诊断](diagnosis.py)输出 `thresholds.json`、`steps.csv`、`events.csv`、`posture.csv`、`warnings.csv` 和 `scatter.png` 等。按模型和工况计算预警，主口径为 `bounded=True`、`subset=eligible`。前十步没有完整历史。拟合增益只对原命令做一步预测，不改变已执行的动作，不能据此推算闭环回报。
 
+### v1.0 闭环评估与 M4 回放
+
+[M4 入口](m4.py)使用已归档的 M3 数据。需保留原协议、`7219485` 版 M3 的源码快照、五个模型目录、清单、离线报告及同目录的 `audit.json`。检查会绑定原版源码哈希和阈值文件，另核验当前版本；这些本机归档未随代码发布。下例沿用上文变量，其中 `$m3` 指向原始 M3 路径前缀，`$weak11` 指向开发期的 0.8 评估。若已收集数据，只需按原目录顺序向最后一条命令传入检查目录、五批结果并使用新的输出目录。
+
+```powershell
+$m4 = "../runs/$(Get-Date -Format yyyyMMdd_HHmmss)_M4"
+$gate = "${m4}_check"
+& $python experiment.py m4-check $gate --baseline $weak11 --inputs "${m3}_matrix" "${m3}_report"
+if ($LASTEXITCODE) { throw 'm4-check' }
+$runs = @()
+foreach ($s in 101..105) {
+    $out = "${m4}_seed$s"
+    & $python experiment.py m4 $out --train-seed $s --inputs $gate
+    if ($LASTEXITCODE) { throw "m4 $s" }
+    $runs += $out
+}
+& $python experiment.py m4-report "${m4}_report" --inputs $gate @runs
+```
+
+主规划流复用 M3 的 120 回合 B。新增三种增益下的 A、D、R，两档衰减的知情 K，以及 0.8 下第二规划流的 B、R，共 520 个 200 步回合。K 从 t=0 起在模型预演中使用真实增益，命令在环境端只缩放一次。正常 K 引用 B，0.8 的 F 引用 A，引用均记零新增步。第二流只更换 CEM、成员分派和采样噪声，同一模型只算一次训练。
+
+[离线报表](m4_report.py)的主终点在 `paired.csv` 取 `stream=main, gain=0.8, contrast=R-B, period=all`。先对同一训练种子的 8 个固定初态求均值，再对 5 个种子等权平均。`streams.csv`、`bottoms.csv` 和 `leave_one_out.csv` 分别记录换流、过底和逐一留出结果。[配对图和各组控制图](m4_plots.py)只读回合汇总表。
+
 ## 复现范围
 
 1. 第一回合均匀随机采样 200 步。每个训练回合结束后，用目前为止所有训练转移更新模型。后九回合由 PETS 控制。最终用第 2,000 步更新后的固定快照评估，评估轨迹不参与训练。
