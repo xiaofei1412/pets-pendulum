@@ -157,6 +157,28 @@ foreach ($s in 101..105) {
 
 [离线报表](m4_report.py)的主终点在 `paired.csv` 取 `stream=main, gain=0.8, contrast=R-B, period=all`。先对同一训练种子的 8 个固定初态求均值，再对 5 个种子等权平均。`streams.csv`、`bottoms.csv` 和 `leave_one_out.csv` 分别记录换流、过底和逐一留出结果。[配对图和各组控制图](m4_plots.py)只读回合汇总表。
 
+### M5-E1 时间结构探索
+
+本地复核在已冻结的模型、阈值和正式实验之外另记步数。需要原协议、探索方案和运行存档。命令使用未占用的输出名，`$dev11` 为原开发回归目录，`$matrix`、`$report3`、`$report4` 依次为 M3 锁定清单、M3 离线报告、M4 离线报告。旧阶段的复跑需使用各自源码版本及同环境存档。
+
+```powershell
+$e1 = "../runs/$(Get-Date -Format yyyyMMdd_HHmmss)_E1"
+& $python experiment.py m5-check "${e1}_check" --baseline $dev11 --inputs $matrix $report3 $report4
+if ($LASTEXITCODE) { throw 'm5-check' }
+$batches = @()
+foreach ($s in 101..105) {
+    $out = "${e1}_seed$s"
+    & $python experiment.py m5 $out --train-seed $s --inputs "${e1}_check"
+    if ($LASTEXITCODE) { throw "m5 $s" }
+    $batches += $out
+}
+& $python experiment.py m5-report "${e1}_report" --inputs "${e1}_check" @batches
+```
+
+[入口](m5.py)在开发验收后冻结 160 条序列和 640 个回合键。每条序列包含 100 步正常、100 步 60% 力矩，按 50 步分块或固定首步后打乱。两个开局互补。每回合重置历史，切换时继续用已有历史。B 不补偿，M 在十步命令 RMS 达标时固定用先验均值 0.8，A 用历史估计，R 另需残差超阈。M 的固定赋值不算拟合。
+
+[闭环表](m5_report.py)的探索量 T 为分块的 A−M 减打乱的 A−M，先平均两个开局，再依次平均八个初态和五个模型。见 `t_components.csv` 和 `pooled.csv` 中的 `block-mix / both / A-M / all`。[机制表](m5_mechanism.py)的 `b_` 列仅比较原版 B 相同状态和命令上的预测，汇总从 t=10 开始。两类结果分开解释。
+
 ## 复现范围
 
 1. 第一回合均匀随机采样 200 步。每个训练回合结束后，用目前为止所有训练转移更新模型。后九回合由 PETS 控制。最终用第 2,000 步更新后的固定快照评估，评估轨迹不参与训练。

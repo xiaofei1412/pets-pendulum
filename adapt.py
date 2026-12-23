@@ -1,6 +1,7 @@
 """Causal actuator gain estimation from completed transitions only."""
 
 from collections import deque
+from time import perf_counter
 
 import numpy as np
 import torch
@@ -62,7 +63,7 @@ class Monitor:
     def observe(self, obs, u, nxt, bounded):
         self.history.append((obs.copy(), u, float(nxt[2]), bounded.std(), nxt[2] - bounded.mean()))
 
-    def decision(self):
+    def decision(self, *, timed=False):
         d = r = c = np.nan
         h = 1.
         full = len(self.history) == WINDOW
@@ -73,9 +74,17 @@ class Monitor:
         score = d if self.method == 'D' else r
         triggered = full and (self.method == 'A' or bool(score > self.threshold))
         estimated = eligible and triggered
+        fit_ms = 0.
         if estimated:
+            if timed:
+                start = perf_counter()
             raw = predictions(self.model, np.asarray(obs), np.asarray(u))
             error = np.asarray(after)[:, None] - raw.clip(-8, 8).mean(axis=-1)
             h = float(best_gain(error.T))
-        return dict(D=d, R=r, C=c, eligible=eligible, triggered=triggered, estimated=estimated,
-                    estimate=h, corrected=h != 1., model_gain=h)
+            if timed:
+                fit_ms = (perf_counter() - start) * 1000
+        result = dict(D=d, R=r, C=c, eligible=eligible, triggered=triggered, estimated=estimated,
+                      estimate=h, corrected=h != 1., model_gain=h)
+        if timed:
+            result['fit_ms'] = fit_ms
+        return result

@@ -25,7 +25,7 @@ import gymnasium as gym
 import numpy as np
 import torch
 
-from adapt import GRID, MIN_RMS, PENALTY, WINDOW, Monitor
+from adapt import GRID, MIN_RMS, PENALTY, WINDOW, Monitor, rms, signals
 from model import Ensemble, targets
 from planner import Config, ExpectedMPC, GraphMPC, MPC, reward
 
@@ -165,18 +165,27 @@ def save_npz(path, **data):
         np.savez_compressed(stream, **data)
 
 
+def fixed_mean(commands):
+    """M 只在最近 10 条命令的 RMS 达到资格门槛时采用已知平均值。"""
+    return .8 if len(commands) == WINDOW and rms(commands) >= MIN_RMS else 1.
+
+
 @torch.inference_mode()
-def episode(root, manifest, model, phase, seed, method, checkpoint, gain=None):
+def episode(root, manifest, model, phase, seed, method, checkpoint, gain=None, *, schedule=None):
     c, seeds, device = manifest['config'], manifest['seeds'], manifest['device']
     if gain is None:
         gain = 1.0 if phase == 'train' else c['gain']
-    name = trajectory_name(c['train_seed'], checkpoint, gain, method, seed)
+    if schedule is not None:
+        assert method in ('B', 'M', 'A', 'R') and len(schedule['bits']) == c['steps']
+        name = f"s{c['train_seed']}_step{checkpoint}_{schedule['order']}_{schedule['start']}_{method}_{seed}.npz"
+    else:
+        name = trajectory_name(c['train_seed'], checkpoint, gain, method, seed)
     if 'planner_seed' in c:
         name = f"p{c['planner_seed']}_" + name
     monitor = None
     if method == 'U':
         random = np.random.default_rng(seeds['random'][str(seed)])
-    elif method in ('B', 'K', 'K10', 'A', 'D', 'R', 'E'):
+    elif method in ('B', 'K', 'K10', 'A', 'D', 'R', 'E') or (method == 'M' and schedule is not None):
         planner = GraphMPC if c.get('cuda_graph') else MPC
         if method == 'E':
             planner = ExpectedMPC
@@ -185,7 +194,7 @@ def episode(root, manifest, model, phase, seed, method, checkpoint, gain=None):
             monitor = Monitor(model, method, c['threshold_D' if method == 'D' else 'threshold_R'])
     else:
         raise ValueError(f'Unknown method: {method}')
-    render = phase == 'eval' and seed == c['render_seed'] and gain == 1.
+    render = phase == 'eval' and seed == c['render_seed'] and gain == 1. and schedule is None
     env = Actuator(gym.make(c['env'], render_mode='rgb_array' if render else None), gain)
     records, frames = [], []
     try:
@@ -200,8 +209,12 @@ def episode(root, manifest, model, phase, seed, method, checkpoint, gain=None):
                 u = np.float32(random.uniform(-2, 2))
             else:
                 if monitor:
-                    decision = monitor.decision()
+                    decision = monitor.decision(timed=schedule is not None)
                     h = decision['model_gain']
+                    decision_ms = (perf_counter() - start) * 1000
+                elif method == 'M':
+                    # 只读已发出的命令。固定均值是先验，不接收当前真实增益。
+                    h = fixed_mean([r['u'] for r in records[-WINDOW:]])
                     decision_ms = (perf_counter() - start) * 1000
                 else:
                     h = 1.0 if method == 'E' else planning_gain(method, t, gain)
@@ -210,6 +223,8 @@ def episode(root, manifest, model, phase, seed, method, checkpoint, gain=None):
             sync(device)
             ms = (perf_counter() - start) * 1000
             record = dict(obs=obs, u=u, latency_ms=ms, model_gain=h)
+            if method == 'M':
+                record['monitor_ms'] = decision_ms
             if 'planner_seed' in c:
                 record.update(train_seed=c['train_seed'], planner_seed=c['planner_seed'])
             if checkpoint or (phase == 'eval' and c.get('formal_entry')):
@@ -228,6 +243,9 @@ def episode(root, manifest, model, phase, seed, method, checkpoint, gain=None):
                     record.update(d=record['omega_bounded'].std(),
                                   prediction_checkpoint=checkpoint or c['checkpoints'][-1])
             action = np.array([u], dtype=np.float32)
+            if schedule is not None:
+                # 动作选定后才按步取真实增益，不在切换时重置监测器或规划热启动。
+                env.gain = 1. if schedule['bits'][t] == '1' else .6
             nxt, raw, done, timeout, _ = env.step(action)
             if 'd' in record:
                 residual = float(nxt[2]) - record['omega_bounded'].mean()
@@ -251,6 +269,12 @@ def episode(root, manifest, model, phase, seed, method, checkpoint, gain=None):
     finally:
         env.close()
     data = {k: np.asarray([r[k] for r in records]) for k in records[0]}
+    if schedule is not None and not monitor:
+        # B 和 M 的残差仅用于离线诊断，不属于其控制成本。
+        data.update(signals(data['next_obs'][:, 2], data['omega_bounded'], data['u']))
+        data.update(triggered=np.zeros(t+1, bool), estimated=np.zeros(t+1, bool),
+                    corrected=data['model_gain'] != 1., fit_ms=np.zeros(t+1))
+        data.setdefault('monitor_ms', np.zeros(t+1))
     save_npz(root / phase / name, **data)
     if render:
         save_npz(root / 'frames' / name, frames=frames)
@@ -271,7 +295,11 @@ def episode(root, manifest, model, phase, seed, method, checkpoint, gain=None):
         row['planner_seed'] = c['planner_seed']
     if monitor or c.get('formal_entry'):
         row.update(eligible_rate=None, estimate_rate=None, monitor_mean_ms=None)
-    if monitor:
+    if schedule is not None:
+        row.update(order=schedule['order'], start=schedule['start'], schedule_sha256=schedule['schedule_sha256'],
+                   scenario=schedule['order']+'_'+schedule['start'], gain=None,
+                   fit_total_ms=data['fit_ms'].sum())
+    if monitor or schedule is not None:
         row.update(eligible_rate=data['eligible'].mean(), gate_rate=data['triggered'].mean(),
                    estimate_rate=data['estimated'].mean(), monitor_mean_ms=data['monitor_ms'].mean())
     with (root / 'episodes.csv').open('a', encoding='utf8', newline='') as stream:

@@ -16,7 +16,8 @@ from adapt import GRID, MIN_RMS, PENALTY, WINDOW
 from report import write_table
 
 
-MODES = ('preflight', 'matrix', 'm3', 'm3-report', 'm4-check', 'm4', 'm4-report')
+MODES = ('preflight', 'matrix', 'm3', 'm3-report', 'm4-check', 'm4', 'm4-report',
+         'm5-check', 'm5', 'm5-report')
 PROTOCOL = 'd8185091fd90d0475d87cdfd06e20542435434eafecd071b1701c1816f61c36c'
 TRAINS = (101, 102, 103, 104, 105)
 CALIBRATION = tuple(range(2100, 2110))
@@ -284,11 +285,12 @@ def execute(args):
         raise ValueError('Protocol digest mismatch')
     phase, root, inputs = args.mode, args.root, args.inputs or []
     counts = {'preflight':8, 'matrix':1, 'm3':1, 'm3-report':1+len(TRAINS),
-              'm4-check':2, 'm4':1, 'm4-report':1+len(TRAINS)}
+              'm4-check':2, 'm4':1, 'm4-report':1+len(TRAINS),
+              'm5-check':3, 'm5':1, 'm5-report':1+len(TRAINS)}
     if len(inputs) != counts[phase]:
         raise ValueError('Check ordered input directories')
-    if args.train_seed not in (TRAINS if phase in ('m3', 'm4') else (None,)):
-        raise ValueError('Only m3 and m4 accept a locked training seed')
+    if args.train_seed not in (TRAINS if phase in ('m3', 'm4', 'm5') else (None,)):
+        raise ValueError('Only m3, m4 and m5 accept a locked training seed')
     device = 'cpu' if phase.endswith('-report') else args.device
     c = settings(11, range(1100, 1108), range(1200, 1210), device) if phase == 'preflight' else {}
     torch.set_num_threads(ex.settings()['threads'])
@@ -304,7 +306,10 @@ def execute(args):
         assert digest(root/'protocol.md') == m['protocol_sha256'] == PROTOCOL
         if device == 'cuda':
             torch.cuda.reset_peak_memory_stats()
-        if phase.startswith('m4'):
+        if phase.startswith('m5'):
+            from m5 import run
+            run(root, m, inputs, args.train_seed, args.baseline)
+        elif phase.startswith('m4'):
             from m4 import run
             run(root, m, inputs, args.train_seed, args.baseline)
         else:
