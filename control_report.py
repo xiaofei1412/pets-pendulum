@@ -47,11 +47,11 @@ def check_trace(z, row, gain, method, config):
     if 'model_gain' not in z:  # v0.1 的 B 尚无此字段
         assert method == 'B' and 'trajectory' not in row
         z['model_gain'] = np.ones(200)
-    if method in ('A', 'R'):
+    if method in ('A', 'D', 'R'):
         replay = signals(after[:, 2], z['omega_bounded'], u)
         for name in ('D', 'R', 'C', 'eligible'):
             np.testing.assert_allclose(z[name], replay[name], atol=1e-10, rtol=0)
-        expected = np.isfinite(z['R']) if method == 'A' else z['R'] > config['threshold_R']
+        expected = np.isfinite(z['R']) if method == 'A' else z[method] > config['threshold_' + method]
         np.testing.assert_array_equal(z['triggered'], expected)
         np.testing.assert_array_equal(z['estimated'], z['triggered'] & z['eligible'])
         np.testing.assert_array_equal(z['corrected'], z['model_gain'] != 1)

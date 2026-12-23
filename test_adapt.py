@@ -1,4 +1,4 @@
-"""M2b 接口自检。只用已知分布与合成观测，不调用 Pendulum。"""
+"""监测器与正式入口自检。除力矩核验外均用合成观测。"""
 
 import unittest
 from pathlib import Path
@@ -10,8 +10,8 @@ import numpy as np
 import torch
 
 from adapt import GRID, Monitor, fit, predictions, signals
-from experiment import episode, seed_map, settings
-from planner import Config, ExpectedMPC
+from experiment import Actuator, episode, seed_map, settings
+from planner import Config, ExpectedMPC, reward
 
 
 class LinearPE(torch.nn.Module):
@@ -42,10 +42,40 @@ class Replay(gym.Env):
         self.t += 1
         if self.t > 10:
             self.omega = self.future
-        return np.array([1., 0., self.omega]), raw, False, self.t == 20, {}
+        return np.array([1., 0., self.omega]), raw, False, self.t == 20, {'future': self.future}
+
+
+def replay(root, method, gain, future):
+    c = settings(11)
+    # 未选中信号的阈值故意高于合成数据，接反时首窗就会漏报。
+    c.update(steps=20, threshold_R=0.01 if method == 'R' else 7.,
+             threshold_D=1. if method == 'D' else 7., render_seed=None)
+    c['planner'].update(horizon=3, population=24, elites=4, iterations=2)
+    manifest = dict(config=c, seeds=seed_map(c), device='cpu', completed_episodes=0)
+    with patch('experiment.gym.make', return_value=Replay(future)):
+        return episode(root, manifest, LinearPE(), 'eval', 1101, method, 2000, gain=gain)
 
 
 class TestAdapt(unittest.TestCase):
+    def test_strong_attenuation(self):
+        wrapped = Actuator(gym.make('Pendulum-v1'), gain=0.6)
+        raw = gym.make('Pendulum-v1')
+        self.addCleanup(wrapped.close)
+        self.addCleanup(raw.close)
+        obs, _ = wrapped.reset(seed=1100)
+        np.testing.assert_array_equal(obs, raw.reset(seed=1100)[0])
+        u = np.array([2.], dtype=np.float32)
+        applied = np.array([1.2], dtype=np.float32)
+        np.testing.assert_array_equal(wrapped.action(u), applied)
+        nxt, r_env, *_ = wrapped.step(u)
+        reference, r_raw, *_ = raw.step(applied)
+        np.testing.assert_array_equal(nxt, reference)
+        self.assertEqual(r_env, r_raw)
+        c, s, omega = obs.astype(float)
+        r_cmd = reward(np.arctan2(s, c), omega, 2.)
+        self.assertAlmostEqual(r_env - r_cmd, 0.00256, delta=2e-7)
+        print(f'g=0.6, u=2, applied=1.2, r_env-r_cmd={r_env-r_cmd:.8f}')
+
     def test_signals_use_only_completed_steps(self):
         y, u, bounded = np.zeros(12), np.zeros(12), np.zeros((12, 5))
         bounded[0] = np.arange(-2, 3)
@@ -77,7 +107,8 @@ class TestAdapt(unittest.TestCase):
         obs = np.array([1., 0., 0.])
         for method, u, threshold, triggered, eligible in [
                 ('R', 0.25, 0.25, False, True), ('R', 0.25, 0.24, True, True),
-                ('R', 0.125, 0.1, True, False), ('A', 0.25, 1., True, True)]:
+                ('R', 0.125, 0.1, True, False), ('D', 0.125, 0.1, True, False),
+                ('A', 0.25, 1., True, True)]:
             monitor = Monitor(LinearPE(), method, threshold)
             for _ in range(10):
                 cold = monitor.decision()
@@ -89,6 +120,20 @@ class TestAdapt(unittest.TestCase):
             self.assertEqual(d['estimated'], triggered and eligible)
             self.assertEqual(d['corrected'], d['estimated'])
             self.assertAlmostEqual(d['model_gain'], 0.5 if d['estimated'] else 1.)
+
+    def test_disagreement_and_residual_use_separate_histories(self):
+        obs = np.array([1., 0., 0.])
+        # 第一个窗口 D=2、R=1，第二个 D=0、R=3。信号恰等于阈值时不报警。
+        for method, threshold, expected in [('D', 1., (True, False)), ('D', 2., (False, False)),
+                                            ('R', 1., (False, True)), ('R', 3., (False, False))]:
+            monitor = Monitor(LinearPE(), method, threshold)
+            for points, alarm in zip((np.array([-2., 0., 1., 2., 4.]), np.full(5, 3.)), expected):
+                for _ in range(10):
+                    monitor.observe(obs, 1., obs, points)
+                choice = monitor.decision()
+                self.assertEqual(choice['triggered'], alarm)
+                self.assertEqual(choice['estimated'], alarm)
+                self.assertEqual(choice['model_gain'], 0.5 if alarm else 1.)
 
     def test_clip_members_before_averaging(self):
         model = LinearPE()
@@ -107,23 +152,34 @@ class TestAdapt(unittest.TestCase):
         self.assertEqual(d['estimate'], 1.)
 
     def test_privileged_fields_and_future_do_not_change_actions(self):
-        c = settings()
-        c.update(steps=20, threshold_R=0.01, render_seed=None)
-        c['planner'].update(horizon=3, population=24, elites=4, iterations=2)
-        manifest = dict(config=c, seeds=seed_map(c), device='cpu', completed_episodes=0)
         with TemporaryDirectory() as folder:
             root = Path(folder)
             (root / 'eval').mkdir()
-            for method in ('A', 'R'):
-                with patch('experiment.gym.make', side_effect=[Replay(2.), Replay(-2.)]):
-                    a, b = [episode(root, manifest, LinearPE(), 'eval', 1101, method, 2000, gain=g)
-                            for g in (1., 0.8)]
+            for method in ('A', 'R', 'D'):
+                a, b = replay(root, method, 1., 2.), replay(root, method, .8, -2.)
                 for key in ('gain', 'applied', 'reward_env', 'next_obs'):
                     self.assertFalse(np.array_equal(a[key][:11], b[key][:11]))
-                for key in ('obs', 'estimate', 'model_gain', 'u'):
+                for key in ('obs', 'D', 'R', 'eligible', 'triggered', 'estimate', 'model_gain', 'u'):
                     np.testing.assert_array_equal(a[key][:11], b[key][:11])
                 np.testing.assert_array_equal(a['model_gain'][:10], np.ones(10))
                 self.assertAlmostEqual(a['model_gain'][10], 0.5)
+
+    def test_reused_controls(self):
+        from formal import equivalent
+
+        self.assertEqual(equivalent('K', 1.), 'B')
+        self.assertEqual(equivalent('K', .8), 'K')
+        self.assertEqual(equivalent('F', .8), 'A')
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'eval').mkdir()
+            b, k = replay(root, 'B', 1., 2.), replay(root, 'K', 1., 2.)
+            for key in ('model_gain', 'u', 'next_obs', 'reward_cmd'):
+                np.testing.assert_array_equal(k[key], b[key])
+            # p=1 时 F 的选择序列等于合格掩码，直接复用 A，无需生成另一条 F 轨迹。
+            a = replay(root, 'A', .8, 2.)
+            np.testing.assert_array_equal(a['estimated'], a['eligible'])
+            self.assertTrue(a['corrected'].any())
 
     def test_expected_mpc_propagates_one_mean_without_noise(self):
         planner = ExpectedMPC(LinearPE(), Config(horizon=3), 'cpu', (1, 2, 3))

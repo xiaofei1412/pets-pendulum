@@ -40,6 +40,11 @@ class MPC:
         p, b = self.cfg.particles, self.cfg.members
         order = torch.rand(h, n, p, generator=self.assignment, device=self.device).argsort(-1)
         noise = torch.randn(h, b, n * p // b, 2, generator=self.noise, device=self.device)
+        return self.rollout(state, actions, order, noise, self.model_gain)
+
+    def rollout(self, state, actions, order, noise, gain):
+        n, h = actions.shape
+        p, b = self.cfg.particles, self.cfg.members
         particles = state.expand(n, p, 2)
         total = actions.new_zeros(n)
         for t in range(h):
@@ -51,7 +56,7 @@ class MPC:
             # Gymnasium 先计当前状态的奖励。按步对粒子求均值后无需恢复粒子编号。
             total += reward(theta, omega, u).mean((0, 2))
             # 增益只进入预演的动力学。代价、精英更新及实际命令都用原 u。
-            model_u = u if self.model_gain == 1.0 else u * self.model_gain
+            model_u = u * gain
             x = torch.stack((theta.cos(), theta.sin(), omega, model_u), -1).reshape(b, -1, 4)
             mean, var = self.model.predict(x)
             delta = (mean + var.sqrt() * noise[t]).view_as(grouped)
@@ -81,6 +86,30 @@ class MPC:
         plan = self.optimize(state)
         self.mean = torch.cat((plan[1:], plan.new_zeros(1)))
         return plan[0].item()
+
+
+class GraphMPC(MPC):
+    """只重放固定形状的粒子计算。每轮的采样、分派和精英更新仍在图外。"""
+
+    def rollout(self, state, actions, order, noise, gain):
+        if not hasattr(self, 'buffers'):
+            # 首轮直接用于本次 CEM，兼作预热，不另抽随机数或模拟额外候选。
+            self.buffers = (state.clone(), actions.clone(), order.clone(), noise.clone(), state.new_tensor(gain))
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                result = super().rollout(*self.buffers)
+            torch.cuda.current_stream().wait_stream(stream)
+            return result
+        for dest, src in zip(self.buffers, (state, actions, order, noise)):
+            dest.copy_(src)
+        self.buffers[-1].fill_(gain)
+        if not hasattr(self, 'graph'):
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.graph):
+                self.scores = super().rollout(*self.buffers)
+        self.graph.replay()
+        return self.scores
 
 
 class ExpectedMPC(MPC):

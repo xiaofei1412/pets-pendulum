@@ -54,7 +54,7 @@ class Monitor:
     """每次 reset 新建。接口只接收观测、命令和固定模型基于原命令的预测。"""
 
     def __init__(self, model, method, threshold):
-        if method not in ('A', 'R'):
+        if method not in ('A', 'D', 'R'):
             raise ValueError(method)
         self.model, self.method, self.threshold = model, method, threshold
         self.history = deque(maxlen=WINDOW)
@@ -70,7 +70,8 @@ class Monitor:
             obs, u, after, spread, residual = zip(*self.history)
             d, r, c = map(rms, (spread, residual, u))
         eligible = bool(c >= MIN_RMS)
-        triggered = full and (self.method == 'A' or bool(r > self.threshold))
+        score = d if self.method == 'D' else r
+        triggered = full and (self.method == 'A' or bool(score > self.threshold))
         estimated = eligible and triggered
         if estimated:
             raw = predictions(self.model, np.asarray(obs), np.asarray(u))
