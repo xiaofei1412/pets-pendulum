@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="用真实的 Pendulum-v1 仿真记录，对比 PETS 控制单摆时不同的力矩估计策略。">
+  <title>PETS · 单摆实验</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230c2937'/%3E%3Cpath d='M11 25 21 7' stroke='%235be4c1' stroke-width='3'/%3E%3Ccircle cx='21' cy='7' r='4' fill='%235be4c1'/%3E%3Ccircle cx='11' cy='25' r='3' fill='white'/%3E%3C/svg%3E">
+  <script defer src="traces.js"></script>
+  <script defer src="replay.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <div class="brand">
+        <svg width="33" height="33" viewBox="0 0 34 34" aria-hidden="true">
+          <rect width="34" height="34" rx="9" fill="#0c2937"/>
+          <path d="M6 12 A13 13 0 0 1 26 10" stroke="#82a4ae" fill="none" stroke-width="1.5"/>
+          <path d="M12 25 22 9" stroke="#66e1bf" stroke-width="3"/>
+          <circle cx="22" cy="9" r="4.5" fill="#66e1bf"/><circle cx="12" cy="25" r="3.2" fill="#fff"/>
+        </svg>
+        PETS <span>Pendulum</span>
+      </div>
+      <nav>
+        <a href="report-zh.pdf" id="report" target="_blank" rel="noopener"></a>
+        <a href="https://github.com/xiaofei1412/pets-pendulum" target="_blank" rel="noopener">GitHub ↗</a>
+        <div class="langs">
+          <button type="button" id="zh" lang="zh-CN">中文</button>
+          <button type="button" id="en" lang="en">EN</button>
+        </div>
+      </nav>
+    </div>
+  </header>
+  <main class="wrap">
+    <section class="intro">
+      <h1 id="heading"></h1>
+      <p id="intro"></p>
+    </section>
+    <div class="layout">
+      <div class="chooser">
+        <label for="choice" id="chooseText"></label>
+        <div class="selectrow">
+          <select id="choice"></select>
+          <button type="button" id="prev"><svg viewBox="0 0 20 20"><path d="m12.5 4-6 6 6 6"/></svg></button>
+          <button type="button" id="next"><svg viewBox="0 0 20 20"><path d="m7.5 4 6 6-6 6"/></svg></button>
+        </div>
+      </div>
+      <section class="stage" id="stage">
+        <div class="stage-head">
+          <span><i class="dot"></i><span id="actualLabel"></span> <b id="actual"></b></span>
+          <span class="counter"><span id="stepLabel"></span> <b id="step"></b> / 200</span>
+        </div>
+        <div id="dials"></div>
+        <div class="timeline">
+          <div class="chart-head"><span id="plotLabel"></span><span id="scrubHint"></span></div>
+          <div class="plot">
+            <svg id="curve" viewBox="0 0 800 100" preserveAspectRatio="none" aria-hidden="true">
+              <path d="M0 6H800 M0 50H800 M0 94H800" class="horizontal"/>
+              <path d="M200 6V94 M400 6V94 M600 6V94" class="vertical"/>
+              <polyline id="path0" stroke="var(--warm)"/>
+              <polyline id="path1" stroke="var(--cool)"/>
+            </svg>
+            <div id="cursor"><i></i><i></i></div>
+            <input id="scrub" type="range" min="0" max="200" value="0" step="1">
+            <div class="scale" aria-hidden="true"><span>0</span><span>50</span><span>100</span><span>150</span><span>200</span></div>
+          </div>
+        </div>
+        <div class="controls">
+          <button type="button" id="play">
+            <svg id="playIcon" viewBox="0 0 20 20"><path d="M5 3 16 10 5 17Z"/></svg>
+            <svg id="pauseIcon" viewBox="0 0 20 20" hidden><path d="M6 4V16 M14 4V16" stroke-width="3.5"/></svg>
+            <span></span>
+          </button>
+          <button type="button" id="restart">
+            <svg viewBox="0 0 20 20"><path d="M3.5 3.5v5h5 M4 8a6.7 6.7 0 1 1 .6 5"/></svg>
+            <span></span>
+          </button>
+          <button type="button" id="moment"></button>
+          <select id="speed">
+            <option value="0.25">0.25×</option><option value="0.5">0.5×</option>
+            <option value="1" selected>1×</option><option value="2">2×</option>
+          </select>
+        </div>
+      </section>
+      <section class="notes" aria-live="polite" aria-atomic="true">
+        <p class="meta" id="meta"></p>
+        <h2 id="question"></h2>
+        <p class="story" id="story"></p>
+        <section class="summary">
+          <div id="compareLabel"></div>
+          <div class="result"><span id="name0"></span><b id="final0"></b></div>
+          <div class="result"><span id="name1"></span><b id="final1"></b></div>
+          <div class="result diff"><span id="diffLabel"></span><strong id="gap"></strong></div>
+        </section>
+        <p id="context"></p>
+      </section>
+    </div>
+    <section class="guide">
+      <h2 id="guideTitle"></h2>
+      <p id="guideText"></p>
+      <p id="source"></p>
+    </section>
+  </main>
+  <noscript>回放需要启用 JavaScript。Enable JavaScript to replay the recorded runs.</noscript>
+</body>
+</html>
